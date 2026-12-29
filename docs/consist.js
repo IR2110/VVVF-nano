@@ -24,14 +24,19 @@ export class ConsistCoordinator {
 		this.announce();
 		this.post({type: "discover"});
 		this.onStatus?.(identity.state);
+		// The page gave up on a bad link that the OS kept open, so the board is still
+		// following the old shared trajectory and nobody drives it any more.
+		if (identity.manager && identity.state !== "off") void this.detach();
 	}
 	update(identity) {
 		if (!this.identity || !validIdentity(identity)) return;
 		// Notifications already in the BLE queue must not restart a detached pair.
 		if (this.detachingToken && identity.token === this.detachingToken && identity.state !== "off") return;
 		if (identity.state === "off") {
+			const detached = !!this.detachingToken;
 			this.detachingToken = null;
 			clearTimeout(this.detachTimer);
+			if (detached) this.offer();
 		}
 		const changed = identity.state !== this.identity.state || identity.token !== this.identity.token ||
 			identity.manager !== this.identity.manager;
@@ -49,7 +54,7 @@ export class ConsistCoordinator {
 		return unique.slice(0, 2);
 	}
 	offer() {
-		if (!this.ready || this.settling || this.asked || this.busy || this.identity?.state !== "off") return;
+		if (!this.ready || this.settling || this.asked || this.busy || this.detachingToken || this.identity?.state !== "off") return;
 		const pair = this.pair();
 		if (pair.length !== 2 || pair[1].session !== this.session || pair.some(p => p.state !== "off")) return;
 		this.asked = true;

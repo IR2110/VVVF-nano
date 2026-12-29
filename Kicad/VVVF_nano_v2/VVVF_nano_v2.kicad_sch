@@ -8546,7 +8546,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "LED_white"
+		(property "Value" "LED_green"
 			(at 86.36 109.5374 90)
 			(show_name no)
 			(do_not_autoplace no)
@@ -8885,7 +8885,7 @@
 				)
 			)
 		)
-		(property "Value" "1.5k"
+		(property "Value" "1k"
 			(at 135.89 175.26 90)
 			(show_name no)
 			(do_not_autoplace no)

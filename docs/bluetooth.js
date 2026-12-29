@@ -22,10 +22,60 @@ export function encodeConsistMotion(frame) {
 const decoder = new TextDecoder(),
 	encoder = new TextEncoder();
 const MAX_FRAGMENT_BYTES = 65535; // uint16 total length in the on-wire header.
+// Radio noise delays packets rather than losing the link. Keep waiting until just
+// before the firmware's 3 s control lease (WEB_HEARTBEAT_TIMEOUT_MS) expires.
+const LINK_LOST_MS = 2500;
+const HEARTBEAT_RETRY_MS = 370;
+const STATE_LOST_MS = 3000;
+// Stop reconnecting only when it keeps failing, e.g. a board in a reset loop.
+const DROP_WINDOW_MS = 60000, MAX_DROPS = 5, MAX_RECONNECTS = 10;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// CRC-16/IBM-3740, identical to ble_check.h. Check complete messages, not
+// individual fragments, so an incomplete message never updates the display.
+export function frameCheck(kind, bytes) {
+	let crc = 0xffff;
+	for (let i = -1; i < bytes.length; ++i) {
+		let x = (crc >>> 8) ^ (i < 0 ? kind : bytes[i]);
+		x ^= x >>> 4;
+		crc = ((crc << 8) ^ (x << 12) ^ (x << 5) ^ x) & 0xffff;
+	}
+	return crc;
+}
+export function checkedWrite(bytes) {
+	if (!bytes.length || bytes.length > 251) throw Error("Bluetooth指令の長さが不正です");
+	const out = new Uint8Array(bytes.length + 4);
+	out[0] = 0xa5;
+	out[1] = bytes.length;
+	out.set(bytes, 2);
+	new DataView(out.buffer).setUint16(bytes.length + 2, frameCheck(0xa5, bytes), true);
+	return out;
+}
+
+// A browser GATT promise may never settle, even after a disconnect.
+function bounded(operation, signal, ms) {
+	return new Promise((resolve, reject) => {
+		const cancel = () => {
+			clearTimeout(timer);
+			reject(Error("Bluetooth接続が切断されました。再接続を試みています。"));
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", cancel);
+			reject(Error("Bluetooth通信がタイムアウトしました。"));
+		}, ms);
+		signal.addEventListener("abort", cancel, {once: true});
+		Promise.resolve(operation).then(resolve, reject).finally(() => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", cancel);
+		});
+		if (signal.aborted) cancel();
+	});
+}
 // One in-progress frame per kind. A missing/old fragment cannot corrupt a frame.
 export class FragmentReader {
-	constructor() {
+	constructor(checked = false) {
 		this.frames = new Map();
+		this.checked = checked;
 	}
 	push(view) {
 		if (view.byteLength < 8) throw Error("Bluetoothデータが不正です");
@@ -50,12 +100,8 @@ export class FragmentReader {
 			frame = { id, total, offset: 0, bytes: new Uint8Array(total) };
 			this.frames.set(kind, frame);
 		}
-		if (
-			!frame ||
-			frame.id !== id ||
-			frame.total !== total ||
-			frame.offset !== offset
-		) {
+		if (!frame || frame.id !== id) return null;
+		if (frame.total !== total || frame.offset !== offset) {
 			this.frames.delete(kind);
 			return null;
 		}
@@ -63,6 +109,7 @@ export class FragmentReader {
 		frame.offset += bytes.length;
 		if (frame.offset !== total) return null;
 		this.frames.delete(kind);
+		if (this.checked && frameCheck(kind, frame.bytes) !== id) return null;
 		return { kind, bytes: frame.bytes };
 	}
 }
@@ -139,10 +186,28 @@ export function decodeBleState(bytes, patterns) {
 	].forEach((key, i) => (s[key] = v.getUint32(48 + i * 4, true)));
 	return s;
 }
-export async function readBlePatterns(meta, command, run = (fn) => fn()) {
-	let page = await run(async () => JSON.parse(decoder.decode(await meta.readValue())));
+export async function readBlePatterns(meta, command, run = (fn) => fn(), onBoot, onCheck) {
+	let checked;
+	const read = async () => {
+		const data = await meta.readValue();
+		const raw = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+		const text = decoder.decode(raw);
+		const page = JSON.parse(text);
+		const hasCheck = page?.crc16 !== undefined;
+		if (hasCheck) {
+			const suffix = ',"crc16":"' + page.crc16 + '"}';
+			if (!/^[0-9a-f]{4}$/.test(page.crc16) || !text.endsWith(suffix) ||
+				frameCheck(0x50, raw.subarray(0, raw.length - suffix.length)) !== parseInt(page.crc16, 16))
+				throw Error("形式情報の通信エラー");
+		}
+		if (checked !== undefined && checked !== hasCheck) throw Error("形式情報の通信エラー");
+		checked = hasCheck;
+		return page;
+	};
+	let page = await run(read);
 	if (Array.isArray(page)) {
 		if (!page.length) throw Error("パターン情報が不正です");
+		onCheck?.(false);
 		return page;
 	}
 	const total = page?.total;
@@ -152,15 +217,21 @@ export async function readBlePatterns(meta, command, run = (fn) => fn()) {
 	for (let index = 0; index < total; ++index) {
 		if (index !== 0 || page.pattern?.id !== 0) {
 			page = await run(async () => {
-				await command.writeValueWithResponse(new Uint8Array([0x50, index & 255, index >> 8]));
-				return JSON.parse(decoder.decode(await meta.readValue()));
+				const selector = new Uint8Array([0x50, index & 255, index >> 8]);
+				await command.writeValueWithResponse(checked ? checkedWrite(selector) : selector);
+				const next = await read();
+				if (next?.version !== 1 || next.total !== total || next.pattern?.id !== index)
+					throw Error("パターン情報が不正です");
+				return next;
 			});
 		}
 		if (page?.version !== 1 || page.total !== total || page.pattern?.id !== index ||
 			typeof page.pattern.name !== "string" || !page.pattern.name.length)
 			throw Error("パターン情報が不正です");
+		if (index === 0 && Number.isInteger(page.boot?.reset_reason)) onBoot?.(page.boot);
 		patterns.push(page.pattern);
 	}
+	onCheck?.(checked);
 	return patterns;
 }
 
@@ -169,7 +240,9 @@ export class BleTransport {
 		this.session = session;
 		this.client = null;
 		this.web = false;
+		this.shield = null;
 		this.everJoined = false;
+		this.checked = false;
 		this.joined = false;
 		this.onMembership = null;
 		this.consist = null;
@@ -190,11 +263,29 @@ export class BleTransport {
 		this.rx = { since: performance.now(), bytes: 0, waves: 0 };
 		this.connecting = null;
 		this.generation = 0;
+		this.lifetime = new AbortController();
+		this.reconnectAttempts = 0;
+		this.reconnectPaused = false;
+		this.lastDrop = -Infinity;
+		this.drops = [];
+		this.physicalLink = false;
 		this.closed = false;
 		this.stream = null;
-		this.listener = (e) => this.receive(e.target.value);
+		this.listener = (e) => {
+			if (e.target === this.stream) this.receive(e.target.value);
+		};
+		this.onDrop = (e) => {
+			if (e.target === this.device) this.disconnected(true);
+		};
 	}
 	async connect({choose = false} = {}) {
+		if (choose) {
+			this.reconnectPaused = false;
+			this.lastDrop = -Infinity;
+			this.drops = [];
+			this.reconnectAttempts = 0;
+		}
+		if (this.reconnectPaused) return;
 		if (choose && !this.device) this.chooseDevice = true;
 		this.closed = false;
 		if (this.connecting) return this.connecting;
@@ -233,9 +324,7 @@ export class BleTransport {
 							optionalServices: [BLE_UUID.service],
 						});
 			localStorage.setItem("vvvf-device", this.device.id);
-			this.device.addEventListener("gattserverdisconnected", () =>
-				this.disconnected(),
-			);
+			this.device.addEventListener("gattserverdisconnected", this.onDrop);
 		}
 		if (this.device.gatt.connected && this.command) return;
 		const device = this.device, generation = this.generation;
@@ -244,47 +333,65 @@ export class BleTransport {
 				throw Error("Bluetooth接続が切断されました。再接続を試みています。");
 		};
 		// Do not use service objects from an attempt that disconnected mid-discovery.
-		const server = await device.gatt.connect();
+		const server = await bounded(device.gatt.connect(), this.lifetime.signal, 12000);
 		check();
-		const service = await this.runGatt(async () => {check(); return server.getPrimaryService(BLE_UUID.service);});
-		check();
-		const characteristic = async (uuid) => {
-			check();
-			const result = await this.runGatt(async () => {check(); return service.getCharacteristic(uuid);});
-			check();
-			return result;
+		this.physicalLink = true;
+		// Only repeat discovery/selection and joining this same logical session.
+		// Keep backoff outside the shared GATT lock so other tabs can send heartbeats.
+		const retry = async (fn) => {
+			for (let attempt = 0; ; ++attempt) {
+				check();
+				try {
+					const value = await fn(attempt);
+					check();
+					return value;
+				} catch (error) {
+					check();
+					if (attempt === 2) throw error;
+					await wait(100 << attempt);
+				}
+			}
 		};
+		const discover = (fn) => retry(() => this.runGatt(() => {check(); return fn();}));
+		const service = await discover(() => server.getPrimaryService(BLE_UUID.service));
+		const characteristic = (uuid) => discover(() => service.getCharacteristic(uuid));
 		const command = await characteristic(BLE_UUID.command);
 		const meta = await characteristic(BLE_UUID.patterns);
-		this.patterns = await readBlePatterns(meta, command, (fn) => this.runGatt(async () => {
+		let boot, checked;
+		const patterns = await readBlePatterns(meta, command, discover, info => {
 			check();
-			const value = await fn();
-			check();
-			return value;
-		}));
+			boot = info;
+			this.onBoot?.(info);
+		}, enabled => { checked = enabled; });
 		check();
-		this.reader = new FragmentReader();
+		this.patterns = patterns;
+		this.checked = checked;
+		this.reader = new FragmentReader(checked);
 		const stream = await characteristic(BLE_UUID.stream);
 		if (this.stream) this.stream.removeEventListener("characteristicvaluechanged", this.listener);
 		this.stream = stream;
 		stream.addEventListener("characteristicvaluechanged", this.listener);
 		this.rx = { since: performance.now(), bytes: 0, waves: 0 };
-		await this.runGatt(async () => {check(); return stream.startNotifications();});
+		await discover(() => stream.startNotifications());
 		check();
 		this.command = command;
-		const response = await this.fetch("/api/command", {
-			body: JSON.stringify({action: "join", value: this.everJoined}),
-		});
+		const response = await retry((attempt) => this.fetch("/api/command", {
+			// Retry with the original shorter request if the adapter cannot send the extension.
+			body: JSON.stringify({action: "join", value: this.everJoined, diag: attempt ? undefined : true}),
+		}));
 		const result = await response.json();
+		check();
 		if (!response.ok) {
 			this.closed = true;
 			throw Error(result.error === "full" ? "同時接続は3画面までです。" : "Dashboardとファームウェアを両方更新してください。");
 		}
 		this.everJoined = true;
 		this.joined = true;
+		this.reconnectAttempts = 0;
+		this.joinedAt = performance.now();
 		this.updateMembership(result.membership);
 		if (!this.client) throw Error("接続情報を取得できませんでした。Dashboardとファームウェアを両方更新してください。");
-		this.onJoin?.(this.client);
+		this.onJoin?.(this.client, {...boot, ...result});
 	}
 	updateMembership(info) {
 		if (info?.version !== 2 || typeof info.web !== "boolean" || !Array.isArray(info.clients)) return;
@@ -296,15 +403,23 @@ export class BleTransport {
 		}
 		this.client = client;
 		this.web = info.web;
+		const shield = info.shield;
+		this.shield = typeof shield?.enabled === "boolean" &&
+			Number.isFinite(shield.min_percent) && Number.isFinite(shield.max_hz) ? shield : null;
 		this.consist = info.consist || null;
 		this.onMembership?.(client);
 	}
 	// Web Locks serialize selector/read pairs across tabs sharing a GATT link.
 	// Each page releases the lock, so other tabs can still send heartbeats.
 	runGatt(fn) {
-		const run = () => globalThis.navigator?.locks?.request
-			? navigator.locks.request(`vvvf-gatt-${this.device?.id}`, fn)
-			: fn();
+		const {signal} = this.lifetime;
+		const run = () => {
+			signal.throwIfAborted();
+			const execute = () => bounded(fn(), signal, 4000);
+			if (!globalThis.navigator?.locks?.request) return execute();
+			return navigator.locks.request(`vvvf-gatt-${this.device?.id}`,
+				{signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])}, execute);
+		};
 		const result = this.gattQueue.catch(() => {}).then(run);
 		this.gattQueue = result;
 		return result;
@@ -328,7 +443,8 @@ export class BleTransport {
 			} else {
 				const reply = JSON.parse(decoder.decode(frame.bytes)),
 					pending = this.pending.get(reply.request);
-				if (pending && reply.session === this.session) {
+				if (pending && reply.session === this.session && Number.isInteger(reply.status) &&
+					reply.status >= 200 && reply.status <= 599 && ![204, 205, 304].includes(reply.status)) {
 					if (Number.isFinite(reply.uptime_ms) && Number.isFinite(pending.sentAt)) {
 						const receivedAt = performance.timeOrigin + performance.now();
 						const rtt = receivedAt - pending.sentAt;
@@ -360,8 +476,24 @@ export class BleTransport {
 			/* discard malformed/incomplete telemetry, keeping the control lease independent */
 		}
 	}
-	disconnected() {
+	disconnected(physical = false) {
+		// Only count a real GATT loss once. A rejected write and the subsequent
+		// browser disconnect event can both arrive for the same physical link.
+		if (!this.closed && this.physicalLink && (physical || !this.device?.gatt.connected)) {
+			this.physicalLink = false;
+			const now = performance.now();
+			this.drops = this.drops.filter((at) => now - at < DROP_WINDOW_MS);
+			this.drops.push(now);
+			if (this.drops.length >= MAX_DROPS) this.reconnectPaused = true;
+			this.lastDrop = now;
+		}
+		if (!this.closed && this.joined) {
+			try { this.onDisconnect?.(this.state); } catch {} // Never delay teardown for the log.
+		}
 		++this.generation;
+		this.lifetime.abort();
+		this.lifetime = new AbortController();
+		this.gattQueue = Promise.resolve();
 		if (this.stream)
 			this.stream.removeEventListener(
 				"characteristicvaluechanged",
@@ -373,6 +505,7 @@ export class BleTransport {
 		this.clockEstimate = null;
 		this.client = null;
 		this.web = false;
+		this.shield = null;
 		this.consist = null;
 		this.joined = false;
 		this.onMembership?.(null);
@@ -386,10 +519,32 @@ export class BleTransport {
 	}
 	scheduleReconnect() {
 		if (!this.device || this.closed || this.connecting || this.reconnectTimer) return;
+		if (this.reconnectPaused || this.reconnectAttempts >= MAX_RECONNECTS) {
+			this.reconnectPaused = true;
+			return;
+		}
+		const delay = Math.min(500 << this.reconnectAttempts++, 8000);
 		this.reconnectTimer = setTimeout(() => {
 			this.reconnectTimer = null;
 			void this.connect().catch(() => {});
-		}, 2000);
+		}, performance.now() - this.lastDrop < 3000 ? 3000 : delay);
+	}
+
+	async heartbeat() {
+		const generation = this.generation, started = performance.now(), replies = [];
+		// Repeat the beat to keep the lease alive, but accept a late reply to any
+		// earlier one: on a noisy link the ACK is usually delayed, not lost.
+		while (performance.now() - started < LINK_LOST_MS) {
+			if (!this.joined || generation !== this.generation) return;
+			replies.push(this.fetch("/api/command", {body: '{"action":"heartbeat"}'}));
+			const reply = await Promise.race([
+				Promise.any(replies).catch(() => wait(HEARTBEAT_RETRY_MS)),
+				wait(HEARTBEAT_RETRY_MS),
+			]);
+			if (reply?.ok) return;
+			if (reply) break; // A rejected session needs a new join.
+		}
+		if (generation === this.generation) this.disconnected();
 	}
 
 	async fetch(path, options = {}) {
@@ -397,15 +552,16 @@ export class BleTransport {
 			throw Error("Bluetooth接続待ち");
 		if (path === "/api/command") {
 			const characteristic = this.command;
+			const payload = JSON.parse(options.body);
 			const request = ++this.request,
 				body = encoder.encode(
-					JSON.stringify({ ...JSON.parse(options.body), session: this.session, request }),
+					JSON.stringify({ ...payload, session: this.session, request }),
 				);
 			return new Promise((resolve, reject) => {
 				const timer = setTimeout(() => {
 					this.pending.delete(request);
 					reject(Error("Bluetooth応答待ちがタイムアウトしました。"));
-				}, 1400);
+				}, payload.action === "heartbeat" ? LINK_LOST_MS : 1400);
 				this.pending.set(request, { resolve, reject, timer });
 				// Application acknowledgement includes the request ID and policy result.
 				// Avoid Windows ATT response stalls during simultaneous notifications.
@@ -413,7 +569,7 @@ export class BleTransport {
 					if (this.command !== characteristic || !this.pending.has(request))
 						throw Error("Bluetoothの接続が途絶しました。");
 					this.pending.get(request).sentAt = performance.timeOrigin + performance.now();
-					return characteristic.writeValueWithoutResponse(body);
+					return characteristic.writeValueWithoutResponse(this.checked ? checkedWrite(body) : body);
 				}).catch((e) => {
 					clearTimeout(timer);
 					this.pending.delete(request);
@@ -424,7 +580,10 @@ export class BleTransport {
 		if (path === "/api/patterns")
 			return new Response(JSON.stringify(this.patterns));
 		if (path === "/api/state") {
-			if (!this.joined || !this.state || performance.now() - this.stateAt > 1200)
+			// Some adapters stop notifying without emitting gattserverdisconnected.
+			if (this.joined && performance.now() - Math.max(this.joinedAt, this.stateAt) > STATE_LOST_MS)
+				this.disconnected();
+			if (!this.joined || !this.state || performance.now() - this.stateAt > LINK_LOST_MS)
 				throw Error("状態更新待ち");
 			return new Response(JSON.stringify({...this.state, web: this.web}));
 		}
@@ -455,7 +614,8 @@ export class BleTransport {
 			const live = Number.isFinite(frame.host_at) ? {...frame,
 				at_ms: (frame.at_ms + Math.round(elapsed)) >>> 0,
 				speed: advanceMotion({...frame, at: frame.host_at}, now)} : frame;
-			return command.writeValueWithoutResponse(encodeConsistMotion(live));
+			const bytes = encodeConsistMotion(live);
+			return command.writeValueWithoutResponse(this.checked ? checkedWrite(bytes) : bytes);
 		});
 	}
 	close() {
@@ -466,8 +626,9 @@ export class BleTransport {
 		// using the same underlying OS connection. Timeout covers a lost leave.
 		if (this.command && this.device?.gatt.connected) {
 			const bytes = encoder.encode(JSON.stringify({action: "leave", session: this.session}));
-			void this.command.writeValueWithoutResponse(bytes).catch(() => {});
+			void this.command.writeValueWithoutResponse(this.checked ? checkedWrite(bytes) : bytes).catch(() => {});
 		}
+		this.device?.removeEventListener?.("gattserverdisconnected", this.onDrop);
 		this.device = null;
 		this.disconnected();
 	}

@@ -141,6 +141,10 @@ header .page-title {
 	position: absolute;
 	right: 345px;
 	top: 0;
+	color: inherit;
+	background: transparent;
+	border: none;
+	padding: 0 6px;
 	font-weight: 300
 }
 
@@ -179,6 +183,44 @@ header .page-title {
 	position: relative;
 	height: 526px;
 	background: var(--hatch)
+}
+
+/* Fills the gap above the readouts. */
+#firmware-note {
+	position: absolute;
+	top: 0;
+	left: 0;
+	width: 100%;
+	height: 24px;
+	margin: 0;
+	background: #ffc000;
+	color: #222;
+	font-size: 16px;
+	font-weight: 500;
+	line-height: 24px;
+	text-align: center
+}
+
+#firmware-note a {
+	color: inherit
+}
+
+#firmware-note-close {
+	position: absolute;
+	top: 0;
+	right: 0;
+	width: 44px;
+	height: 100%;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: inherit;
+	font-size: 22px;
+	line-height: 1
+}
+
+#firmware-note-close:hover {
+	background: #0002
 }
 
 .readouts {
@@ -695,7 +737,7 @@ header .page-title {
 }
 
 .patterns>div {
-	height: 274px;
+	height: 254px;
 	border: 12px solid #d9d9d9;
 	background: repeating-linear-gradient(to bottom, #a5a5a5 0px, #a5a5a5 40px, #bfbfbf 40px, #bfbfbf 80px);
 	overflow-y: scroll;
@@ -738,10 +780,52 @@ header .page-title {
 	outline-offset: -2px
 }
 
-.patterns>p {
-	margin: 4px 0;
+.pattern-settings {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 4px 10px;
+	margin-top: 6px;
 	font-size: 12px;
 	color: #666
+}
+
+.shield-controls {
+	display: flex;
+	gap: 6px;
+	margin-left: auto
+}
+
+.shield-controls button {
+	display: inline-flex;
+	align-items: center;
+	gap: 12px;
+	padding: 4px 10px;
+	font-size: 16px;
+	color: #393939;
+	background: #fff;
+	border: 1px solid #888;
+	border-radius: 4px
+}
+
+#shield-value {
+	min-width: 56px;
+	line-height: 26px;
+	background: #555;
+	color: #fff;
+	border-radius: 2px;
+	font-size: 14px
+}
+
+#shield-mode[aria-pressed="true"] #shield-value {
+	background: #002060
+}
+
+.shield-controls button:disabled {
+	color: inherit;
+	background: transparent;
+	border-color: transparent
 }
 
 .pulse[data-mode="none"]>strong,
@@ -902,24 +986,41 @@ header .page-title {
 		outline-color: #e8e8e8
 	}
 
-	.patterns>p {
+	.pattern-settings {
 		color: #bcbcbc
 	}
 
 	#connect-device,
-	#toggle-wave {
-		background: #fff;
-		color: #000
+	#toggle-wave,
+	.shield-controls button:enabled {
+		background: #383838;
+		color: #e8e8e8;
+		border: 1px solid #777
+	}
+
+	#shield-mode[aria-pressed="true"] #shield-value {
+		background: #24557e;
+		color: #fff
+	}
+
+	:is(#connect-device, #toggle-wave, .shield-controls button):enabled:hover {
+		filter: brightness(1.2)
+	}
+
+	:is(#connect-device, #toggle-wave, .shield-controls button):focus-visible {
+		outline: 2px solid #8dcaff;
+		outline-offset: 2px
 	}
 
 	#connect-device:disabled,
 	#toggle-wave:disabled {
 		background: #303030;
+		border-color: #444;
 		color: #aaa
 	}
 }
 
-:is(#wave-dialog, #consist-dialog) {
+dialog {
 	max-width: min(540px, calc(100vw - 32px));
 	padding: 24px;
 	border: 0;
@@ -928,12 +1029,12 @@ header .page-title {
 	color: #222;
 	background: white;
 }
-:is(#wave-dialog, #consist-dialog)::backdrop { background: rgb(0 0 0 / 45%); }
+dialog::backdrop { background: rgb(0 0 0 / 45%); }
 :is(#wave-question, #consist-question) { font-size: 22px; font-weight: 500; }
-:is(#wave-dialog, #consist-dialog) div { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
-:is(#wave-dialog, #consist-dialog) button { min-width: 90px; padding: 8px 16px; font-size: 18px; }
+dialog div { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+dialog button { min-width: 90px; padding: 8px 16px; font-size: 18px; }
 @media (prefers-color-scheme: dark) {
-	:is(#wave-dialog, #consist-dialog) { background: #252525; color: #eee; }
+	dialog { background: #252525; color: #eee; }
 }
 
 .readout-details { display: contents; }
@@ -962,7 +1063,7 @@ header .page-title {
 	}
 	header img { position: static; width: 95px; height: 29px; }
 	header .page-title { position: static; grid-column: 2; font-size: 18px; }
-	#connection { position: static; grid-column: 3; font-size: 12px; white-space: nowrap; }
+	#connection { position: static; grid-column: 3; font-size: 12px; white-space: nowrap; min-height: 32px; padding: 0; }
 	#connection::before { width: 9px; height: 9px; margin-right: 5px; vertical-align: 0; }
 	.running {
 		position: static;
@@ -990,6 +1091,7 @@ header .page-title {
 	#toggle-wave { grid-column: 1 / -1; width: calc(50% - 4px); justify-self: end; }
 	.scope { height: 82px; }
 	.control-panel { height: auto; padding: 10px 10px 12px; }
+	#firmware-note { position: relative; width: auto; height: auto; margin-bottom: 10px; padding: 6px 48px 6px 8px; font-size: 13px; line-height: 1.5; }
 	.readouts {
 		--state-width: 98px;
 		--readout-panel: #d9d9d9;
@@ -1140,7 +1242,8 @@ header .page-title {
 	.pattern-filter { min-height: 44px; font-size: 13px; }
 	.patterns > div { height: 188px; border-width: 6px; }
 	.pattern { height: auto; min-height: 44px; font-size: 12px; line-height: 1.4; padding: 7px 9px; white-space: normal; overflow-wrap: anywhere; }
-	.patterns > p { font-size: 11px; }
+	.pattern-settings { font-size: 11px; }
+	.shield-controls button { min-height: 44px; font-size: 14px; }
 }
 @media (max-width: 359px) and (pointer: coarse) {
 	header { grid-template-columns: 80px minmax(0, 1fr) auto; gap: 8px 6px; }

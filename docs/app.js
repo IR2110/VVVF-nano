@@ -6,8 +6,10 @@ import {
 	pwmBadgeMode,
 	STATE_PERIOD_MS,
 } from "./telemetry.js";
-import { BleTransport } from "./bluetooth.js?v=20261102-immediate";
-import { ConsistCoordinator } from "./consist.js?v=20261102-immediate";
+import { BleTransport } from "./bluetooth.js?v=20261225-patience";
+import { ConsistCoordinator } from "./consist.js?v=20261225-rejoin";
+// Same value as FIRMWARE_VERSION in ESP32/config.h.
+const LATEST_FIRMWARE = 2;
 const session = crypto.randomUUID();
 const bluetooth = new BleTransport(session);
 const $ = (id) => document.getElementById(id);
@@ -19,10 +21,12 @@ let state = null,
 	notchWanted = null,
 	notchInFlight = null,
 	notchInFlightAt = 0,
-	notchSending = false;
+	notchSending = false,
+	firmwareNoteClosed = false;
 let masconDrag = null;
 let hostNotch = null;
 let couplingStatus = "off";
+let shieldPending = false;
 let patterns = [];
 let frame = null,
 	waveDirty = true,
@@ -73,6 +77,7 @@ $("consist-yes").addEventListener("click", () => {consistDialog.close(); void co
 $("consist-no").addEventListener("click", () => consistDialog.close());
 waveDialog.addEventListener("close", () => coupling.allowOffer());
 bluetooth.onMembership = (client) => {
+	$("connect-device").disabled = bluetooth.joined;
 	if (client) {
 		coupling.update({...bluetooth.consist, manager: !!client.manager});
 		forwardConsistState();
@@ -88,11 +93,18 @@ bluetooth.onMembership = (client) => {
 	owned = canControl;
 	refreshControls();
 };
-bluetooth.onJoin = (client) => {
+bluetooth.onJoin = (client, info) => {
+	$("connect-device").disabled = true;
+	// Firmware from before version numbers sends none.
+	$("firmware-note").hidden = firmwareNoteClosed || (info.firmware ?? 0) >= LATEST_FIRMWARE;
 	coupling.joined({...bluetooth.consist, manager: !!client.manager});
 	if (!client.first && !waveDialog.open) waveDialog.showModal();
 	if (!waveDialog.open) coupling.allowOffer();
 };
+$("firmware-note-close").addEventListener("click", () => {
+	firmwareNoteClosed = true;
+	$("firmware-note").hidden = true;
+});
 async function setWave(show) {
 	try {await command("wave", show);}
 	catch (error) {message(error.message);}
@@ -165,11 +177,11 @@ mobileLayout.addEventListener("change", resizeLayout);
 resizeLayout();
 const errors = {
 	offline: "ESP32との通信が途絶しました。再接続を試みています。",
-	moving: "パターンは停止中に変更できます。",
+	moving: "設定は停止中に変更できます。",
 	full: "同時接続は3画面までです。",
 	session: "接続情報が失われました。再接続します。",
 	owner: "操作権が解除されました。Web操作を開始してください。",
-	persistence: "パターンを保存できませんでした。",
+	persistence: "設定を基板に保存できませんでした。",
 	notch: "ノッチが範囲外です。",
 	couple: "併結を開始できません。両方のVVVF nanoと画面を更新して再接続してください。",
 };
@@ -192,12 +204,13 @@ function disconnected() {
 		online = false;
 		loseControl();
 	}
-	$("connection").textContent =
+	$("connection").textContent = bluetooth.reconnectPaused ? "再接続停止" :
 		!bluetooth.device ? "接続待ち" : bluetooth.connecting && !bluetooth.everJoined ? "接続中" : "再接続中";
 	$("connection").className =
 		!bluetooth.device ? "waiting" : "offline";
-	$("operation-note").textContent =
-		!bluetooth.device
+	$("operation-note").textContent = bluetooth.reconnectPaused
+		? "切断が続いたため再接続を停止しました。「Bluetooth接続」から再接続してください。"
+		: !bluetooth.device
 			? "Bluetooth接続から「VVVF nano …」（末尾は基板固有のID）を選択してください。"
 			: bluetooth.connecting && !bluetooth.everJoined
 				? "Bluetoothの接続と形式情報の読込みを行っています。"
@@ -260,6 +273,13 @@ function refreshControls() {
 	$("toggle-wave").textContent = bluetooth.client?.wave ? "波形表示を終了" : "波形を表示";
 	$("mascon").disabled = !online || !owned;
 	if ($("mascon").disabled) endMasconDrag();
+	const shield = $("shield-mode");
+	const supported = !!bluetooth.shield;
+	const editable = online && owned && state?.speed_hz === 0 && supported;
+	shield.disabled = !editable || shieldPending;
+	shield.ariaPressed = online && supported ? String(bluetooth.shield.enabled) : null;
+	const value = !online ? "—" : !supported ? "非対応" : bluetooth.shield.enabled ? "ON" : "OFF";
+	if ($("shield-value").textContent !== value) $("shield-value").textContent = value;
 	document
 		.querySelectorAll(".pattern")
 		.forEach(
@@ -415,6 +435,22 @@ async function loadPatterns() {
 	renderPatterns();
 }
 $("two-level-only").addEventListener("change", renderPatterns);
+$("shield-mode").addEventListener("click", async () => {
+	const enabled = !bluetooth.shield.enabled;
+	shieldPending = true;
+	refreshControls();
+	try {
+		await command("shield", enabled);
+		// The ACK confirms the NVS commit. Membership keeps all tabs in sync.
+		if (bluetooth.shield) bluetooth.shield.enabled = enabled;
+		message();
+	} catch (e) {
+		message(e.message);
+	} finally {
+		shieldPending = false;
+		refreshControls();
+	}
+});
 function renderPatterns() {
 	$("pattern-list").replaceChildren();
 	for (const p of patterns) {
@@ -466,13 +502,27 @@ async function pollState() {
 async function sendLatestNotch() {
 	if (notchSending) return;
 	notchSending = true;
+	let retried = false;
 	try {
 		while (notchWanted !== null && owned) {
-			const value = notchWanted;
+			const value = notchWanted, sentEpoch = epoch;
 			notchWanted = null;
 			notchInFlight = value;
 			notchInFlightAt = performance.now();
-			await command("notch", value);
+			try {
+				await command("notch", value);
+				if (retried) message();
+				retried = false;
+			} catch (e) {
+				// The board refused it, or control was lost meanwhile.
+				if (e.status || !owned || epoch !== sentEpoch) throw e;
+				// No reply on a bad link: keep sending the newest notch until the board
+				// takes it. Otherwise it would run at an older one than the screen shows.
+				notchWanted ??= value;
+				retried = true;
+				message(e.message);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+			}
 		}
 	} catch (e) {
 		notchInFlight = null;
@@ -617,31 +667,21 @@ window.addEventListener("keydown", (e) => {
 });
 window.addEventListener("pagehide", () => {coupling.disconnected(); bluetooth.close();});
 let heartbeatPending = false;
-setInterval(async () => {
+async function heartbeat() {
 	if (!online || heartbeatPending) return;
 	heartbeatPending = true;
 	try {
-		await command("heartbeat");
-	} catch (e) {
-		if (e.code === "session") bluetooth.disconnected();
-		disconnected();
+		// Share the GATT write lock, but don't wait behind a lost command reply.
+		await bluetooth.heartbeat();
+		if (!bluetooth.joined) disconnected();
 	} finally {
 		heartbeatPending = false;
 	}
-}, 250);
+}
+setInterval(heartbeat, 250);
 // A worker timer avoids the normal one-second background-tab timer clamp.
 const heartbeatWorker = new Worker("heartbeat.js");
-heartbeatWorker.onmessage = () => {
-	if (online && !heartbeatPending) {
-		heartbeatPending = true;
-		command("heartbeat")
-			.catch((e) => {
-				if (e.code === "session") bluetooth.disconnected();
-				disconnected();
-			})
-			.finally(() => (heartbeatPending = false));
-	}
-};
+heartbeatWorker.onmessage = heartbeat;
 const svgNS = "http://www.w3.org/2000/svg";
 
 function resizeSpeedometer() {
@@ -748,14 +788,17 @@ function draw() {
 	requestAnimationFrame(draw);
 }
 $("connect-device").addEventListener("click", async () => {
+	if (bluetooth.joined) return;
 	$("connect-device").disabled = true;
+	// Automatic reconnects keep the notice closed.
+	firmwareNoteClosed = false;
 	try {
 		await bluetooth.connect({choose: true});
 		message();
 	} catch (e) {
 		message(e.message);
 	} finally {
-		$("connect-device").disabled = false;
+		$("connect-device").disabled = bluetooth.joined;
 	}
 });
 void pollState();

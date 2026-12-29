@@ -5,7 +5,7 @@
 		<meta name="viewport" content="width=device-width,initial-scale=1" />
 		<title>VVVF nano Dashboard</title>
 		<link rel="icon" type="image/png" href="assets/icon.png" />
-		<link rel="stylesheet" href="style.css?v=20261102-host" />
+		<link rel="stylesheet" href="style.css?v=20261225-firmware3" />
 		<script type="module" src="favicon.js"></script>
 	</head>
 	<body>
@@ -39,6 +39,10 @@
 					<canvas id="scope"></canvas>
 				</section>
 				<section class="control-panel">
+					<p id="firmware-note" role="status" hidden>
+						VVVF nanoのファームウェアが古いバージョンです。最新版はこちら：<a href="https://github.com/IR2110/VVVF-nano" target="_blank" rel="noopener">https://github.com/IR2110/VVVF-nano</a>
+						<button id="firmware-note-close" type="button" aria-label="閉じる">×</button>
+					</p>
 					<div class="readouts">
 						<div id="state-badge" class="state-badge">停止</div>
 						<div class="readout-details">
@@ -168,12 +172,20 @@
 								role="listbox"
 								aria-label="PWMパターン"
 							></div>
-							<p id="pattern-note">停止中に変更できます</p>
+							<footer class="pattern-settings">
+								<span id="pattern-note">停止中に変更できます</span>
+								<span class="shield-controls">
+									<button id="shield-mode" type="button" aria-label="VVVF Shieldモード"
+										aria-describedby="pattern-note" disabled>
+										VVVF Shieldモード <strong id="shield-value">—</strong>
+									</button>
+								</span>
+							</footer>
 						</section>
 					</div>
 				</section>
 			</main>
 		</div>
-		<script type="module" src="app.js?v=20261102-operation-status"></script>
+		<script type="module" src="app.js?v=20261225-firmware3"></script>
 	</body>
 </html>
